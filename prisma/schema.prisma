@@ -1,0 +1,599 @@
+// Modelo de datos - Gestión de flota (camionetas y maquinaria pesada)
+// Moneda: soles. Combustible: galones. Camionetas miden KM, maquinaria mide HORAS.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────── USUARIOS ───────────────────────────
+
+enum Rol {
+  ADMIN       // dueño / control total
+  ENCARGADO   // controla, aprueba gastos, ve reportes
+  CONDUCTOR   // conductor u operador: registra y chatea
+}
+
+model Usuario {
+  id            Int       @id @default(autoincrement())
+  nombre        String
+  dni           String    @unique @db.VarChar(8) // identificador de login, ej. 45678912
+  celular       String    @unique            // contacto, ej. 987654321
+  passwordHash  String
+  rol           Rol       @default(CONDUCTOR)
+  activo        Boolean   @default(true)
+  fcmToken      String?   @db.VarChar(512)   // token push del celular (Firebase)
+  // Licencia de conducir (MTC)
+  licenciaNumero      String?
+  licenciaCategoria   String?                  // A-I, A-IIa, A-IIb, A-IIIa, A-IIIb, A-IIIc, B-I, B-IIa, B-IIb, B-IIc
+  licenciaEmision     DateTime? @db.Date
+  licenciaVencimiento DateTime? @db.Date
+  // Fotos de documentos: rutas dentro de la carpeta PRIVADA (no se sirven públicamente; solo control las ve)
+  dniFotoFrente       String?
+  dniFotoReverso      String?
+  licenciaFotoFrente  String?
+  licenciaFotoReverso String?
+  creadoEn      DateTime  @default(now())
+
+  vehiculosAsignados Vehiculo[]      @relation("ConductorAsignado")
+  registros          RegistroDiario[]
+  gastos             Gasto[]         @relation("GastoRegistradoPor")
+  gastosRevisados    Gasto[]         @relation("GastoRevisadoPor")
+  ingresos           Ingreso[]
+  participaciones    Participante[]
+  mensajes           Mensaje[]
+  notificaciones     Notificacion[]
+  historialUbicaciones HistorialUbicacion[]
+  mantenimientosRegistrados Mantenimiento[]    @relation("MantenimientoRegistradoPor")
+  planesCreados             PlanMantenimiento[]
+  estadiasTaller            EstadiaTaller[]      @relation("EstadiaRegistradaPor")
+  contratosCreados          ContratoAlquiler[]   @relation("ContratoCreadoPor")
+  fallasReportadas          ReporteFalla[]       @relation("FallaReportadaPor")
+  fallasAtendidas           ReporteFalla[]       @relation("FallaAtendidaPor")
+}
+
+// ─────────────────────────── VEHÍCULOS ──────────────────────────
+
+enum TipoVehiculo {
+  CAMIONETA
+  CAMION
+  MAQUINARIA
+}
+
+enum Medicion {
+  KM      // camionetas / camiones: odómetro
+  HORAS   // maquinaria: horómetro
+}
+
+enum TipoCombustible {
+  DIESEL
+  GASOLINA
+  GLP
+  GNV
+}
+
+enum EstadoOperativo {
+  EN_OBRA
+  EN_TALLER
+  PARADO
+  EN_RUTA
+}
+
+enum PropositoVehiculo {
+  ALQUILER             // genera ingresos por alquiler/horas (maquinaria o camioneta de renta)
+  ADMINISTRACION_OBRA  // movilización y supervisión (no genera ingreso directo, solo costo)
+}
+
+model Vehiculo {
+  id                    Int               @id @default(autoincrement())
+  codigo                String            @unique     // placa o código interno (ej. "ABC-123" o "EXC-01")
+  nombre                String                      // ej. "Hilux blanca", "Excavadora CAT 320"
+  tipo                  TipoVehiculo
+  medicion              Medicion
+  marca                 String?
+  modelo                String?
+  anio                  Int?
+  combustible           TipoCombustible   @default(DIESEL)
+  lecturaActual         Decimal           @default(0) @db.Decimal(12, 2)  // km u horas acumuladas
+  estadoOperativo       EstadoOperativo   @default(EN_OBRA)
+  fechaEstado           DateTime          @default(now())                 // fecha desde que está en ese estado (para contar días)
+  ubicacionActual       String?                                           // ej. "Obra Central", "Taller Mecánico", "Patio"
+  obraActualId          Int?                                              // obra donde trabaja ahora (si está EN_OBRA)
+  obraActual            Obra?             @relation("ObraActual", fields: [obraActualId], references: [id])
+  proposito             PropositoVehiculo @default(ALQUILER)              // ALQUILER vs ADMINISTRACION_OBRA
+  consumoEsperado       Decimal?          @db.Decimal(10, 2)              // km/galón esperado o galones/hora
+  tarifaAlquiler        Decimal?          @db.Decimal(12, 2)              // S/ que genera alquilada (por día o por mes, ver tarifaPeriodo)
+  tarifaPeriodo         PeriodoTarifa     @default(DIA)                   // DIA: monto por día hábil | MES: monto mensual (se reparte en los días hábiles del mes)
+  activo                Boolean           @default(true)
+  conductorId           Int?
+  conductor             Usuario?          @relation("ConductorAsignado", fields: [conductorId], references: [id])
+  // GPS en vivo
+  latitud               Decimal?          @db.Decimal(10, 7)
+  longitud              Decimal?          @db.Decimal(10, 7)
+  velocidad             Decimal?          @db.Decimal(6, 2)
+  rumbo                 Decimal?          @db.Decimal(5, 2)
+  ultimaConexionGps     DateTime?
+  creadoEn              DateTime          @default(now())
+
+  registros            RegistroDiario[]
+  gastos               Gasto[]
+  ingresos             Ingreso[]
+  mantenimientos       Mantenimiento[]
+  documentos           DocumentoVehiculo[]
+  conversaciones       Conversacion[]
+  historialUbicaciones HistorialUbicacion[]
+  planesMantenimiento  PlanMantenimiento[]
+  estadiasTaller       EstadiaTaller[]
+  contratos            ContratoAlquiler[]
+  fallas               ReporteFalla[]
+}
+
+// ─────────────────────────── TALLER Y PÉRDIDAS ──────────────────
+
+enum MotivoTaller {
+  AVERIA                    // falla mecánica / eléctrica
+  MANTENIMIENTO_PREVENTIVO  // programado
+  MANTENIMIENTO_CORRECTIVO
+  ACCIDENTE                 // choque / daño
+  ESPERA_REPUESTOS          // parada esperando piezas
+  REVISION_TECNICA
+  // Motivos de unidad parada (fuera de taller)
+  SIN_OBRA                  // no hay obra / contrato donde trabajar
+  SIN_CHOFER                // no hay chofer u operador asignado
+  CLIMA_O_ACCESO            // lluvias, vía cerrada, permisos
+  OTRO
+}
+
+enum TipoInactividad {
+  TALLER   // en reparación / mantenimiento
+  PARADA   // operativa pero sin trabajar (sin obra, sin chofer...)
+}
+
+enum PeriodoTarifa {
+  DIA
+  MES
+}
+
+// Cada vez que una unidad deja de producir (entra a taller o queda parada): por qué, cuánto tiempo
+// y cuánto se dejó de ganar. La PÉRDIDA es el ingreso dejado de generar; los gastos van aparte.
+model EstadiaTaller {
+  id                   Int          @id @default(autoincrement())
+  vehiculoId           Int
+  vehiculo             Vehiculo     @relation(fields: [vehiculoId], references: [id])
+  tipo                 TipoInactividad @default(TALLER)
+  motivo               MotivoTaller
+  detalle              String?      @db.Text
+  taller               String?                         // dónde está siendo atendida
+  fechaIngreso         DateTime
+  fechaSalidaEstimada  DateTime?    @db.Date
+  fechaSalida          DateTime?                       // null = sigue en taller
+  ingresoDiario        Decimal?     @db.Decimal(12, 2) // si se fija aquí, manda sobre la tarifa / promedio de la unidad
+  notaSalida           String?      @db.Text
+  registradoPorId      Int?
+  registradoPor        Usuario?     @relation("EstadiaRegistradaPor", fields: [registradoPorId], references: [id])
+  creadoEn             DateTime     @default(now())
+  fallas               ReporteFalla[]
+
+  @@index([vehiculoId, fechaSalida])
+  @@index([fechaIngreso])
+}
+
+enum EstadoFalla {
+  PENDIENTE    // recién reportada por el chofer, nadie la revisó
+  EN_ATENCION  // la unidad fue enviada a taller o se está revisando
+  RESUELTA
+  DESCARTADA   // falsa alarma / no requería acción
+}
+
+// Falla o avería que el chofer reporta desde la app (llanta, motor, frenos...). Queda con seguimiento
+// hasta resolverse; si la unidad se envía a taller, se vincula a esa estadía.
+model ReporteFalla {
+  id               Int           @id @default(autoincrement())
+  vehiculoId       Int?
+  vehiculo         Vehiculo?     @relation(fields: [vehiculoId], references: [id])
+  reportadoPorId   Int
+  reportadoPor     Usuario       @relation("FallaReportadaPor", fields: [reportadoPorId], references: [id])
+  tipo             String        @db.VarChar(60)   // LLANTA, MOTOR, FRENOS, HIDRAULICO, ELECTRICO, OTRO
+  descripcion      String        @db.Text
+  fotoUrl          String?
+  latitud          Decimal?      @db.Decimal(10, 7)
+  longitud         Decimal?      @db.Decimal(10, 7)
+  estado           EstadoFalla   @default(PENDIENTE)
+  estadiaId        Int?                              // estadía en taller abierta por esta falla
+  estadia          EstadiaTaller? @relation(fields: [estadiaId], references: [id])
+  notaResolucion   String?       @db.Text
+  atendidoPorId    Int?
+  atendidoPor      Usuario?      @relation("FallaAtendidaPor", fields: [atendidoPorId], references: [id])
+  atendidoEn       DateTime?
+  creadoEn         DateTime      @default(now())
+
+  @@index([estado, creadoEn])
+  @@index([vehiculoId])
+}
+
+// Obra / proyecto / cliente al que se asigna el trabajo (opcional)
+model Obra {
+  id          Int       @id @default(autoincrement())
+  nombre      String
+  cliente     String?
+  ubicacion   String?                // dirección, distrito o referencia (ej. "Huanchaco, km 12")
+  responsable String?                // residente / ingeniero a cargo
+  telefono    String?
+  fechaInicio DateTime? @db.Date
+  fechaFin    DateTime? @db.Date     // fin previsto o real
+  notas       String?   @db.Text
+  activo      Boolean   @default(true)
+  creadoEn    DateTime  @default(now())
+
+  vehiculos Vehiculo[] @relation("ObraActual")
+
+  registros RegistroDiario[]
+  gastos    Gasto[]
+  ingresos  Ingreso[]
+  contratos ContratoAlquiler[]
+}
+
+// ─────────────────────────── OPERACIÓN DIARIA ───────────────────
+
+// Un registro por vehículo por día: lectura inicial/final y trabajo realizado
+model RegistroDiario {
+  id                 Int       @id @default(autoincrement())
+  vehiculoId         Int
+  vehiculo           Vehiculo  @relation(fields: [vehiculoId], references: [id])
+  usuarioId          Int                       // quién lo registró (conductor/operador)
+  usuario            Usuario   @relation(fields: [usuarioId], references: [id])
+  obraId             Int?
+  obra               Obra?     @relation(fields: [obraId], references: [id])
+  fecha              DateTime  @db.Date
+  horaInicio         DateTime?                 // Hora exacta automática al enviar inicio (al mandar foto)
+  horaFin            DateTime?                 // Hora exacta automática al enviar fin (al mandar foto)
+  horasJornada       Decimal?  @db.Decimal(5, 2) // Duración en horas de la jornada
+  lecturaInicial     Decimal   @db.Decimal(12, 2)   // km u horas al inicio
+  lecturaFinal       Decimal   @db.Decimal(12, 2)   // km u horas al final
+  trabajado          Decimal   @db.Decimal(12, 2)   // lecturaFinal - lecturaInicial (km u horas)
+  fotoTableroInicial String?                        // foto del odómetro/horómetro al iniciar
+  fotoTableroFinal   String?                        // foto del odómetro/horómetro al culminar
+  // Coordenadas GPS para auditoría de inicio y fin de jornada
+  latitudInicio      Decimal?  @db.Decimal(10, 7)
+  longitudInicio     Decimal?  @db.Decimal(10, 7)
+  latitudFin         Decimal?  @db.Decimal(10, 7)
+  longitudFin        Decimal?  @db.Decimal(10, 7)
+  observaciones      String?   @db.Text
+  ingresoGenerado    Ingreso?
+  creadoEn           DateTime  @default(now())
+
+  @@unique([vehiculoId, fecha])
+  @@index([fecha])
+}
+
+// ─────────────────────────── GASTOS ─────────────────────────────
+
+enum CategoriaGasto {
+  COMBUSTIBLE
+  REPUESTO
+  MANTENIMIENTO
+  LLANTAS
+  PEAJE
+  VIATICO
+  LAVADO
+  SEGURO
+  OTRO
+}
+
+enum EstadoGasto {
+  PENDIENTE
+  APROBADO
+  RECHAZADO
+}
+
+model Gasto {
+  id                Int            @id @default(autoincrement())
+  vehiculoId        Int?
+  vehiculo          Vehiculo?      @relation(fields: [vehiculoId], references: [id])
+  obraId            Int?
+  obra              Obra?          @relation(fields: [obraId], references: [id])
+  registradoPorId   Int
+  registradoPor     Usuario        @relation("GastoRegistradoPor", fields: [registradoPorId], references: [id])
+  fecha             DateTime       @db.Date
+  categoria         CategoriaGasto
+  descripcion       String?
+  monto             Decimal        @db.Decimal(12, 2)   // total en soles
+  // Si se pagó en dólares: monto original y tipo de cambio usado (monto = montoOriginal × tipoCambio)
+  moneda            Moneda         @default(PEN)
+  montoOriginal     Decimal?       @db.Decimal(12, 2)
+  tipoCambio        Decimal?       @db.Decimal(8, 4)
+  // Repuestos:
+  esRepuesto        Boolean        @default(false)
+  repuestoDetalle   String?
+  estadoRepuesto    String?        @default("COLOCADO") // "COLOCADO" | "EN_STOCK"
+  fechaInstalacion  DateTime?
+  // Combustible y detección de robos:
+  galones           Decimal?       @db.Decimal(10, 3)
+  precioGalon       Decimal?       @db.Decimal(10, 3)
+  lecturaEnCarga    Decimal?       @db.Decimal(12, 2)   // km/horas al momento de cargar (para rendimiento)
+  alertaCombustible Boolean        @default(false)      // flag de sospecha de robo o consumo anormal
+  diagnosticoIA     String?        @db.Text             // análisis detallado de la IA sobre el consumo
+  // Documento sustentatorio:
+  tipoDocumento     String?        // BOLETA, FACTURA, RECIBO, NINGUNO
+  numeroDocumento   String?
+  rucProveedor      String?
+  proveedor         String?
+  // Flujo de aprobación:
+  estado            EstadoGasto    @default(PENDIENTE)
+  revisadoPorId     Int?
+  revisadoPor       Usuario?       @relation("GastoRevisadoPor", fields: [revisadoPorId], references: [id])
+  revisadoEn        DateTime?
+  comentarioRevision String?
+  // Lo que Gemini extrajo de la foto (para auditoría y mejora):
+  datosIA           Json?
+  // Coordenadas GPS para auditoría antifraude (lugar exacto al cargar combustible)
+  latitud           Decimal?       @db.Decimal(10, 7)
+  longitud          Decimal?       @db.Decimal(10, 7)
+  creadoEn          DateTime       @default(now())
+
+  evidencias    Evidencia[]
+  mantenimiento Mantenimiento?
+
+  @@index([vehiculoId, fecha])
+  @@index([estado])
+}
+
+// Fotos de boletas / recibos adjuntas a un gasto
+model Evidencia {
+  id        Int      @id @default(autoincrement())
+  gastoId   Int
+  gasto     Gasto    @relation(fields: [gastoId], references: [id], onDelete: Cascade)
+  url       String                 // ruta en el servidor o URL pública
+  nombre    String?
+  mime      String?
+  tamano    Int?
+  creadoEn  DateTime @default(now())
+}
+
+// ─────────────────────────── INGRESOS ───────────────────────────
+
+model Ingreso {
+  id              Int      @id @default(autoincrement())
+  vehiculoId      Int
+  vehiculo        Vehiculo @relation(fields: [vehiculoId], references: [id])
+  obraId          Int?
+  obra            Obra?    @relation(fields: [obraId], references: [id])
+  registradoPorId Int
+  registradoPor   Usuario  @relation(fields: [registradoPorId], references: [id])
+  fecha           DateTime @db.Date
+  concepto        String                      // ej. "Alquiler excavadora 8 h", "Flete Trujillo-Chimbote"
+  monto           Decimal  @db.Decimal(12, 2)
+  documento       String?                     // número de factura / guía
+  // Ingreso generado solo a partir de una jornada y el contrato vigente
+  automatico      Boolean  @default(false)
+  contratoId      Int?
+  contrato        ContratoAlquiler? @relation(fields: [contratoId], references: [id])
+  registroId      Int?     @unique             // jornada que lo generó (si se corrige la jornada, se recalcula)
+  registro        RegistroDiario? @relation(fields: [registroId], references: [id], onDelete: SetNull)
+  cantidad        Decimal? @db.Decimal(12, 2)  // horas / km / días cobrados
+  creadoEn        DateTime @default(now())
+
+  @@index([vehiculoId, fecha])
+}
+
+enum ModalidadTarifa {
+  HORA   // por hora de horómetro trabajada (maquinaria)
+  DIA    // por día trabajado
+  MES    // monto fijo mensual
+  KM     // por kilómetro recorrido
+}
+
+// A quién se alquila cada unidad y a cuánto. Cuando se alquila a otra empresa (que paga más o menos)
+// se registra un contrato nuevo: el anterior se cierra solo y el sistema compara y ajusta lo que genera la unidad.
+model ContratoAlquiler {
+  id               Int             @id @default(autoincrement())
+  vehiculoId       Int
+  vehiculo         Vehiculo        @relation(fields: [vehiculoId], references: [id])
+  cliente          String                          // empresa que alquila
+  obraId           Int?
+  obra             Obra?           @relation(fields: [obraId], references: [id])
+  modalidad        ModalidadTarifa
+  tarifa           Decimal         @db.Decimal(12, 2)   // en la moneda del contrato
+  moneda           Moneda          @default(PEN)
+  tipoCambio       Decimal?        @db.Decimal(8, 4)    // si es en dólares
+  minimoPorDia     Decimal?        @db.Decimal(8, 2)    // mínimo cobrable por día (ej. 8 h) en HORA / KM
+  fechaInicio      DateTime        @db.Date
+  fechaFin         DateTime?       @db.Date              // null = vigente
+  generarIngresos  Boolean         @default(true)        // crear el ingreso automático con cada jornada
+  notas            String?         @db.Text
+  creadoPorId      Int?
+  creadoPor        Usuario?        @relation("ContratoCreadoPor", fields: [creadoPorId], references: [id])
+  creadoEn         DateTime        @default(now())
+
+  ingresos Ingreso[]
+
+  @@index([vehiculoId, fechaInicio])
+}
+
+// ─────────────────────────── MANTENIMIENTO Y DOCUMENTOS ─────────
+
+enum Moneda {
+  PEN   // soles
+  USD   // dólares
+}
+
+// Plan de mantenimiento que el encargado define para cada unidad:
+// cada cuántos km / horas de horómetro y/o cada cuántos días se debe hacer.
+// El sistema avisa `diasAviso` días antes (por defecto 5) de llegar al límite.
+model PlanMantenimiento {
+  id               Int       @id @default(autoincrement())
+  vehiculoId       Int
+  vehiculo         Vehiculo  @relation(fields: [vehiculoId], references: [id])
+  nombre           String                         // "Cambio de aceite", "Engrase general", "Filtros"...
+  intervaloLectura Decimal?  @db.Decimal(12, 2)   // cada X km u horas (según la medición de la unidad)
+  intervaloDias    Int?                           // y/o cada X días
+  diasAviso        Int       @default(5)          // avisar con esta anticipación
+  // Desde cuándo se cuenta (se actualiza solo al registrar el mantenimiento)
+  ultimaLectura    Decimal   @db.Decimal(12, 2)
+  ultimaFecha      DateTime  @db.Date
+  activo           Boolean   @default(true)
+  creadoPorId      Int?
+  creadoPor        Usuario?  @relation(fields: [creadoPorId], references: [id])
+  creadoEn         DateTime  @default(now())
+
+  mantenimientos Mantenimiento[]
+
+  @@index([vehiculoId, activo])
+}
+
+model Mantenimiento {
+  id             Int      @id @default(autoincrement())
+  vehiculoId     Int
+  vehiculo       Vehiculo @relation(fields: [vehiculoId], references: [id])
+  planId         Int?                          // plan que se cumplió (si corresponde)
+  plan           PlanMantenimiento? @relation(fields: [planId], references: [id])
+  tipo           String                        // "Cambio de aceite", "Filtros", "Frenos"...
+  descripcion    String?  @db.Text
+  fecha          DateTime @db.Date
+  lecturaEn      Decimal  @db.Decimal(12, 2)   // km/horas cuando se hizo
+  proximaLectura Decimal? @db.Decimal(12, 2)   // alerta cuando el vehículo llegue a esto
+  proximaFecha   DateTime? @db.Date            // o alerta por fecha
+  // Dónde, quién y cuánto
+  taller         String?                       // dónde se hizo: taller, concesionario, en obra...
+  tecnico        String?                       // quién lo hizo: mecánico / técnico responsable
+  moneda         Moneda   @default(PEN)
+  montoOriginal  Decimal? @db.Decimal(12, 2)   // en la moneda en que se pagó
+  tipoCambio     Decimal? @db.Decimal(8, 4)    // S/ por US$ usado (solo si se pagó en dólares)
+  montoSoles     Decimal? @db.Decimal(12, 2)   // lo que entra a los gastos
+  registradoPorId Int?
+  registradoPor  Usuario? @relation("MantenimientoRegistradoPor", fields: [registradoPorId], references: [id])
+  gastoId        Int?     @unique              // vinculado al gasto que lo sustenta
+  gasto          Gasto?   @relation(fields: [gastoId], references: [id])
+  creadoEn       DateTime @default(now())
+
+  @@index([vehiculoId, fecha])
+}
+
+enum TipoDocumento {
+  SOAT
+  REVISION_TECNICA
+  TARJETA_PROPIEDAD
+  POLIZA
+  OTRO
+}
+
+model DocumentoVehiculo {
+  id               Int           @id @default(autoincrement())
+  vehiculoId       Int
+  vehiculo         Vehiculo      @relation(fields: [vehiculoId], references: [id])
+  tipo             TipoDocumento
+  numero           String?
+  entidad          String?                     // aseguradora / centro de revisión técnica
+  fechaInicio      DateTime?     @db.Date
+  fechaVencimiento DateTime?     @db.Date      // alerta X días antes
+  diasAviso        Int           @default(5)
+  archivoUrl       String?
+  activo           Boolean       @default(true) // al renovar, el documento anterior queda como histórico
+  creadoEn         DateTime      @default(now())
+}
+
+// ─────────────────────────── MENSAJERÍA ─────────────────────────
+
+enum TipoConversacion {
+  DIRECTA   // 1 a 1
+  GRUPO     // varios (por obra, por cuadrilla, general)
+}
+
+model Conversacion {
+  id         Int              @id @default(autoincrement())
+  tipo       TipoConversacion
+  nombre     String?                          // solo para grupos
+  vehiculoId Int?                             // grupo ligado a un vehículo (opcional)
+  vehiculo   Vehiculo?        @relation(fields: [vehiculoId], references: [id])
+  creadoEn   DateTime         @default(now())
+
+  participantes Participante[]
+  mensajes      Mensaje[]
+}
+
+model Participante {
+  conversacionId Int
+  conversacion   Conversacion @relation(fields: [conversacionId], references: [id], onDelete: Cascade)
+  usuarioId      Int
+  usuario        Usuario      @relation(fields: [usuarioId], references: [id])
+  ultimaLectura  DateTime?                    // para contar "no leídos"
+  unidoEn        DateTime     @default(now())
+
+  @@id([conversacionId, usuarioId])
+}
+
+enum TipoMensaje {
+  TEXTO
+  IMAGEN
+  ARCHIVO
+  SISTEMA   // "Gasto #12 aprobado", etc.
+}
+
+model Mensaje {
+  id             Int          @id @default(autoincrement())
+  conversacionId Int
+  conversacion   Conversacion @relation(fields: [conversacionId], references: [id], onDelete: Cascade)
+  remitenteId    Int
+  remitente      Usuario      @relation(fields: [remitenteId], references: [id])
+  tipo           TipoMensaje  @default(TEXTO)
+  texto          String?      @db.Text
+  adjuntoUrl     String?
+  gastoId        Int?                          // mensaje que referencia un gasto (ej. "ver boleta")
+  creadoEn       DateTime     @default(now())
+
+  @@index([conversacionId, creadoEn])
+}
+
+// ─────────────────────────── NOTIFICACIONES ─────────────────────
+
+enum TipoNotificacion {
+  MENSAJE
+  GASTO_PENDIENTE
+  GASTO_APROBADO
+  GASTO_RECHAZADO
+  MANTENIMIENTO
+  DOCUMENTO_VENCE
+  CONSUMO_ANORMAL
+  GASTO_SIN_SUSTENTO
+  TARDANZA          // el trabajador no marcó inicio de jornada a tiempo
+  GENERAL
+}
+
+model Notificacion {
+  id        Int              @id @default(autoincrement())
+  usuarioId Int
+  usuario   Usuario          @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  tipo      TipoNotificacion
+  titulo    String
+  cuerpo    String           @db.Text
+  data      Json?                            // ej. { gastoId: 12 } para abrir la pantalla correcta
+  leida     Boolean          @default(false)
+  enviadaPush Boolean        @default(false)
+  creadoEn  DateTime         @default(now())
+
+  @@index([usuarioId, leida])
+}
+
+// ─────────────────────────── RASTREO GPS ─────────────────────────
+
+model HistorialUbicacion {
+  id          Int       @id @default(autoincrement())
+  vehiculoId  Int
+  vehiculo    Vehiculo  @relation(fields: [vehiculoId], references: [id], onDelete: Cascade)
+  usuarioId   Int
+  usuario     Usuario   @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  latitud     Decimal   @db.Decimal(10, 7)
+  longitud    Decimal   @db.Decimal(10, 7)
+  velocidad   Decimal?  @db.Decimal(6, 2)   // km/h
+  precision   Decimal?  @db.Decimal(6, 2)   // metros
+  rumbo       Decimal?  @db.Decimal(5, 2)   // grados 0-360
+  evento      String?   @default("TURNO_ACTIVO") // TURNO_ACTIVO | CARGA_COMBUSTIBLE | INICIO_JORNADA | FIN_JORNADA | AUDITORIA
+  creadoEn    DateTime  @default(now())
+
+  @@index([vehiculoId, creadoEn])
+  @@index([usuarioId])
+}
